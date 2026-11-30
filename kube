@@ -110,14 +110,16 @@ options() {
     exit 0
 }
 no_more_args() {
-    echo>&2 "No more arguments available"
+    if completing; then
+        options "."
+    fi
 }
 completing() {
     # autocomplete calls the script with the typed arguments and "help"
-    [ "${argv[current_arg]}" = help ]
+    [ "${argv[*]: -1}" = help ]
 }
 action() {
-    completing && options ""
+    no_more_args
     "$@"
 }
 read_() {
@@ -484,6 +486,13 @@ case "$context" in
     *)
         if [ "$(current_context 2>/dev/null)" != "$context" ]; then
             use_context "$context"
+            trap '
+                if completing; then
+                    close >/dev/null  # completing
+                else
+                    close
+                fi
+            ' EXIT
         fi
         continue="1"
         ;;
@@ -506,7 +515,7 @@ if [ "$selected_authenticate" ]; then
     if no "$cluster"; then
         options ".cluster: $(clusters "$project")"
     fi
-    completing && options ""
+    no_more_args
 
     if [ "$(current_context 2>/dev/null)" != "gke_$project""_$(echo "$cluster"| sed -r 's/^(.+):(.+)$/\2_\1/')" ]; then
         authenticate "$project" "$cluster"
@@ -550,7 +559,6 @@ esac
 if [ "$continue" ]; then
     continue=""
 else
-    close
     exit 0
 fi
 #</editor-fold>
@@ -574,7 +582,6 @@ esac
 if [ "$continue" ]; then
     continue=""
 else
-    close
     exit 0
 fi
 #</editor-fold>
@@ -596,7 +603,6 @@ if [ "$selected_deployments" ]; then
         "$command_scale")    action scale_deployment "$namespace" "$deployment"    ;;
         "$command_logs")     action deployment_logs "$namespace" "$deployment"     ;;
     esac
-    close
     exit 0
 fi
 #</editor-fold>
@@ -618,7 +624,6 @@ esac
 if [ "$continue" ]; then
     continue=""
 else
-    close
     exit 0
 fi
 if ! completing; then
@@ -651,12 +656,9 @@ esac
 if [ "$continue" ]; then
     continue=""
 else
-    close
     exit 0
 fi
 #</editor-fold>
-
-close
 
 # [other]
 #kubectl get nodes
