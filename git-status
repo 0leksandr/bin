@@ -36,22 +36,20 @@ repo_status() {
 
 if [ $# -gt 0 ]; then
     while IFS= read -r repo; do
-        # COLUMNS=0: no `stty` call in `gst`, which fails without a terminal
-        if ! errors="$(COLUMNS=0 repo_status "$repo" 2>&1 >/dev/null)"; then
+        if ! errors="$(repo_status "$repo" 2>&1 >/dev/null)"; then
             printf '%s\n%s\n\n' "$repo" "$errors" |sed $'s/\033\\[[0-9;]*m//g' >>"$1"  # without colors
         fi
     done <"$list"
     exit 0
 fi
 width=$(awk '{ if (length > w) w = length } END { print w + 2 }' "$list")
-columns=$(( ${COLUMNS:-$(stty size </dev/tty |cut -d' ' -f2)} - width ))  # `gst` clears rows with $COLUMNS spaces
 blank=$(printf "%${width}s" "")
 
 while IFS= read -r repo; do
     name=$(printf "%-${width}s" "$repo")
     printf %s "$name"
     # NUL after the output marks success
-    { COLUMNS=$columns repo_status "$repo" 2>&1 && printf '\0'; } | {
+    { repo_status "$repo" 2>&1 && printf '\0'; } | {
         # byte by byte, so progress text without a line end shows at once
         prefix=$name
         need=0

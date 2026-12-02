@@ -55,9 +55,7 @@ check_reg() {
 }
 
 clear_line() {
-    printf "\r"
-    printf '%*s' "${COLUMNS:-$(stty size </dev/tty |cut -d' ' -f2)}" ""
-    printf "\r"
+    printf '\r\033[K'
 }
 
 git status >/dev/null  # exit and print info if not in git repository
