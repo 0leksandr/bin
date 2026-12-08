@@ -118,17 +118,56 @@ completing() {
     # autocomplete calls the script with the typed arguments and "help"
     [ "${argv[*]: -1}" = help ]
 }
-action() {
+run() {
+    # runs a command: FUNCTION [ARG...] [-read NAME[=DEFAULT]]...
+    # Each `-read` is replaced by the next typed argument (prompted if not given), then the arguments end.
+    local call=()
+    local next_is_read=""
+    local arg
+    local name
+    for arg in "$@"; do
+        if [ "$next_is_read" ]; then
+            next_is_read=""
+            name="${arg%%=*}"
+            local "$name"
+            if [ "$name" = "$arg" ]; then
+                read_ "$name"
+            else
+                read_ "$name" "${arg#*=}"
+            fi
+            call+=("${!name}")
+        elif [ "$arg" = -read ]; then
+            next_is_read="1"
+        else
+            call+=("$arg")
+        fi
+    done
     no_more_args
-    "$@"
+    "${call[@]}"
 }
 read_() {
+    # the next argument, or typed if not given. Used by `run -read`
     local name="$1"
     local default="$2"
 
-    printf "%s: " "$name"
-    read -r value
+    local label=".$name:"  # completion hint; completion inserts it when it is the only option
+    local value
+    next_arg value
+    if completing && no "$value"; then
+        options "$label"
+    fi
+    if [ "$value" = "$label" ]; then
+        next_arg value
+    fi
 
+    if [ ! "$value" ]; then
+        if [ $# -ge 2 ]; then
+            printf "%s [%s]: " "$name" "$default"
+        else
+            printf "%s: " "$name"
+        fi
+        read -r value
+    fi
     if [ ! "$value" ]; then
         if [ $# -ge 2 ]; then
             value="$default"
@@ -284,6 +323,50 @@ service_port() {
         |sed -r "s#$reg#\1#g"                               \
     &&:
 }
+pod_rows() {
+    local namespace="$1"
+
+    # "namespace container pod", one line per container of a pod
+    _cmd "kubectl get pods                                                                                            \
+        $namespace                                                                                                    \
+        --output=custom-columns='NAMESPACE:.metadata.namespace,CONTAINER:.spec.containers[*].name,POD:.metadata.name' \
+        --no-headers"                                                                                                 \
+        |awk '{ n = split($2, names, ","); for (i = 1; i <= n; i++) print $1, names[i], $3 }'                         \
+    &&:
+}
+deployment_rows() {
+    local namespace="$1"
+
+    # "namespace deployment"
+    _cmd "kubectl get deployments                                                 \
+        $namespace                                                                \
+        --output=custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name \
+        --no-headers"                                                             \
+        |awk '{ print $1, $2 }'                                                   \
+    &&:
+}
+in_namespaces() {
+    local namespace="$1"
+    local rows="$2"
+
+    # empty namespace: every namespace that can be listed, in parallel
+    if [ "$namespace" ]; then
+        "$rows" "$namespace"
+    else
+        for namespace in $(namespaces); do
+            # one write per line, so that the parallel outputs do not mix inside a line
+            { "$rows" "--namespace='$namespace'" 2>/dev/null |awk '{ print; fflush() }'; } &
+        done
+        wait
+    fi |sort -u
+}
+match_column() {
+    local column="$1"
+    local regex="$2"
+
+    # ENVIRON keeps the backslashes of the regex, `awk -v` would interpret them
+    column="$column" regex="$regex" awk 'NF && $ENVIRON["column"] ~ ENVIRON["regex"]'
+}
 
 # commands (operations)
 current_context() {
@@ -325,15 +408,13 @@ logs() {
     local container
     container="$(container_option "$2")"
     local pod="$3"
+    local search="$4"  # used without a pod
 
     if [ "$pod" ]; then
         #kubectl logs --namespace "$namespace" --container "$container" "$pod"
 
         _cmd "kubectl logs $namespace '$pod' $container"  # TODO: check namespace
     else
-        local search
-        read_ search ".*"
-
         _cmd "stern $namespace '$search'" ||:
     fi
 }
@@ -341,6 +422,7 @@ errors() {
     local namespace="$1"
     local container="$2"
     local pod="$3"
+    local search="$4"  # used without a pod
 
     #logs "$namespace" "$container" "$pod" | jq -c 'select(.["log.level"] != "DEBUG" and .["log.level"] != "INFO")'
 
@@ -350,8 +432,8 @@ errors() {
         [yellow]=33
         [blue]=34
     )
-    logs "$namespace" "$container" "$pod" \
-        | sed -r "$deduplicate_logs_timestamps" \
+    logs "$namespace" "$container" "$pod" "$search" \
+        | sed -r "$deduplicate_logs_timestamps"     \
         | jq -r '
             select(.["log.level"] != "DEBUG" and .["log.level"] != "INFO") |
             to_entries | map(
@@ -366,8 +448,7 @@ errors() {
 execute_all_pods() {
     local namespace="$1"
     local container="$2"
-
-    read_ command
+    local command="$3"
 
     foreach "_1 $namespace" "_1 $container" pods_for_namespace_container "_1 $command" execute
 }
@@ -377,8 +458,6 @@ execute() {
     container="$(container_option "$2")"
     local pod="$3"
     local command="$4"
-
-    [ "$command" ] || read_ command
 
     _cmd "kubectl exec $namespace $container '$pod' -- '$command'"
 }
@@ -415,16 +494,16 @@ restart_deployment() {
     _cmd "kubectl rollout restart deployment $namespace '$deployment'"
     _cmd "kubectl rollout status deployment $namespace '$deployment'"
 }
-scale_deployment() {
+nr_replicas() {
     local namespace="$1"
     local deployment="$2"
 
-    local current
-    current="$(_cmd "kubectl get deployment $namespace '$deployment' --output=jsonpath='{.spec.replicas}'")"
-    printf "current nr replicas: %s\nnew nr " "$current"
-
-    local replicas
-    read_ replicas "$current"
+    _cmd "kubectl get deployment $namespace '$deployment' --output=jsonpath='{.spec.replicas}'"
+}
+scale_deployment() {
+    local namespace="$1"
+    local deployment="$2"
+    local replicas="$3"
 
     _cmd "kubectl scale deployment $namespace '$deployment' --replicas='$replicas'"
 }
@@ -433,6 +512,39 @@ deployment_logs() {
     local deployment="$2"
 
     _cmd "kubectl logs $namespace 'deployment/$deployment' --all-containers=true"
+}
+find_resources() {
+    local namespace="$1"  # kubectl option; empty: every namespace that can be listed
+    local container="$2"  # $any_container: every container
+    local kinds="$3"      # what to search, in order: namespaces deployments containers pods
+    local regex="$4"
+
+    local pods
+    pods="$(in_namespaces "$namespace" pod_rows)"
+    if [ "$container" != "$any_container" ]; then
+        pods="$(echo "$pods" |container="$container" awk '$2 == ENVIRON["container"]')"
+    fi
+
+    local found=""
+    local kind
+    local matches
+    for kind in $kinds; do
+        case "$kind" in
+            namespaces)  matches="$(namespaces |match_column 1 "$regex")"                                    ;;
+            deployments) matches="$(in_namespaces "$namespace" deployment_rows |match_column 2 "$regex")"    ;;
+            containers)  matches="$(echo "$pods" |awk '{ print $1, $2 }' |sort -u |match_column 2 "$regex")" ;;
+            pods)        matches="$(echo "$pods" |match_column 3 "$regex")"                                  ;;
+        esac
+        if [ "$matches" ]; then
+            echo "$kind:"
+            indented "  " "$matches"
+            found="1"
+        fi
+    done
+    if ! [ "$found" ]; then
+        echo>&2 "nothing matches: $regex"
+        return 1
+    fi
 }
 close() {
     #kubectl config delete-context "$(current_context)"
@@ -457,6 +569,7 @@ command_execute_all_pods="-execute-all-pods"
 command_execute="-execute"
 command_login="-login"
 command_describe="-describe"
+command_find="-find"
 
 #gcloud auth login
 #kubectl api-resources  # list resource types
@@ -475,10 +588,10 @@ if no "$context"; then
     "
 fi
 case "$context" in
-    "$command_hosts")           action dump_hosts            ;;
-    "$command_current_context") action current_context       ;;
-    "$command_status")          action statuses_all_contexts ;;
-    "$command_close")           action close                 ;;
+    "$command_hosts")           run dump_hosts            ;;
+    "$command_current_context") run current_context       ;;
+    "$command_status")          run statuses_all_contexts ;;
+    "$command_close")           run close                 ;;
     "$command_authenticate")
         selected_authenticate="1"
         continue="1"
@@ -535,14 +648,24 @@ if no "$namespace"; then
         $command_keep                                                   \
         $command_hosts                                                  \
         $command_status                                                 \
+        $command_find                                                   \
         .namespace: $(namespaces) $all_namespaces $available_namespaces \
     "
 fi
 case "$namespace" in
-    "$command_telepresence") action telepresence_           ;;
-    "$command_keep")         action keep                    ;;
-    "$command_hosts")        action hosts                   ;;
-    "$command_status")       action statuses_all_namespaces ;;
+    "$command_telepresence") run telepresence_           ;;
+    "$command_keep")         run keep                    ;;
+    "$command_hosts")        run hosts                   ;;
+    "$command_status")       run statuses_all_namespaces ;;
+    "$command_find")
+        run                                          \
+            find_resources                           \
+            ""                                       \
+            "$any_container"                         \
+            "namespaces deployments containers pods" \
+            -read regex                              \
+        &&:
+        ;;
     "$all_namespaces")
         namespace="--all-namespaces=true"
         continue="1"
@@ -570,14 +693,27 @@ if no "$container"; then
         $command_logs                                         \
         $command_errors                                       \
         $command_deployment                                   \
+        $command_find                                         \
         .container: $(containers "$namespace") $any_container \
     "
 fi
 case "$container" in
-    "$command_logs")       action logs "$namespace"               ;;
-    "$command_errors")     action errors "$namespace"             ;;
-    "$command_deployment") selected_deployments="1"; continue="1" ;;
-    *)                     continue="1"                           ;;
+    "$command_logs")   run logs "$namespace" "$any_container" "" -read search=".*"   ;;
+    "$command_errors") run errors "$namespace" "$any_container" "" -read search=".*" ;;
+    "$command_deployment")
+        selected_deployments="1"
+        continue="1"
+        ;;
+    "$command_find")
+        run                               \
+            find_resources                \
+            "$namespace"                  \
+            "$any_container"              \
+            "deployments containers pods" \
+            -read regex                   \
+        &&:
+        ;;
+    *) continue="1" ;;
 esac
 if [ "$continue" ]; then
     continue=""
@@ -595,13 +731,20 @@ if [ "$selected_deployments" ]; then
 
     next_arg command
     if no "$command"; then
-        options "--command: $command_describe $command_restart $command_scale $command_logs"
+        options "--command: $command_describe $command_restart $command_logs $command_scale"
     fi
     case "$command" in
-        "$command_describe") action describe_deployment "$namespace" "$deployment" ;;
-        "$command_restart")  action restart_deployment "$namespace" "$deployment"  ;;
-        "$command_scale")    action scale_deployment "$namespace" "$deployment"    ;;
-        "$command_logs")     action deployment_logs "$namespace" "$deployment"     ;;
+        "$command_describe") run describe_deployment "$namespace" "$deployment" ;;
+        "$command_restart")  run restart_deployment "$namespace" "$deployment"  ;;
+        "$command_logs")     run deployment_logs "$namespace" "$deployment"     ;;
+        "$command_scale")
+            run                                                            \
+                scale_deployment                                           \
+                "$namespace"                                               \
+                "$deployment"                                              \
+                -read replicas="$(nr_replicas "$namespace" "$deployment")" \
+            &&:
+            ;;
     esac
     exit 0
 fi
@@ -613,13 +756,15 @@ if no "$pod"; then
     options "--command:                                                 \
         $command_port_forward                                           \
         $command_execute_all_pods                                       \
+        $command_find                                                   \
         .pod: $(pods_for_namespace_container "$namespace" "$container") \
     "
 fi
 case "$pod" in
-    "$command_port_forward")     action port_forward "$namespace" "$container"     ;;
-    "$command_execute_all_pods") action execute_all_pods "$namespace" "$container" ;;
-    *)                           continue="1"                                      ;;
+    "$command_port_forward")     run port_forward "$namespace" "$container"                      ;;
+    "$command_execute_all_pods") run execute_all_pods "$namespace" "$container" -read command    ;;
+    "$command_find")             run find_resources "$namespace" "$container" "pods" -read regex ;;
+    *)                           continue="1"                                                    ;;
 esac
 if [ "$continue" ]; then
     continue=""
@@ -646,12 +791,12 @@ if no "$command"; then
     options "--command: $command_execute $command_login $command_describe $command_logs $command_errors"
 fi
 case "$command" in
-    "$command_execute")  action execute "$namespace" "$container" "$pod" ;;
-    "$command_login")    action login "$namespace" "$container" "$pod"   ;;
-    "$command_describe") action describe "$namespace" "$pod"             ;;
-    "$command_logs")     action logs "$namespace" "$container" "$pod"    ;;
-    "$command_errors")   action errors "$namespace" "$container" "$pod"  ;;
-    *)                   continue="1"                                    ;;
+    "$command_execute")  run execute "$namespace" "$container" "$pod" -read command ;;
+    "$command_login")    run login "$namespace" "$container" "$pod"                 ;;
+    "$command_describe") run describe "$namespace" "$pod"                           ;;
+    "$command_logs")     run logs "$namespace" "$container" "$pod"                  ;;
+    "$command_errors")   run errors "$namespace" "$container" "$pod"                ;;
+    *)                   continue="1"                                               ;;
 esac
 if [ "$continue" ]; then
     continue=""
