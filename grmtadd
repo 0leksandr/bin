@@ -11,3 +11,5 @@ git remote set-branches --add origin main
 gpsh
 
 git fetch  # for `gst`
+
+_git-add-to-my-repositories

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+# add a repository to the nearest my-repositories.txt in its parents, relative to the file's directory
+# $1: the repository directory, default: the repository of the current directory
+
+path="$(realpath "${1:-$(git rev-parse --show-toplevel)}")"
+file="my-repositories.txt"
+root=${path%/*}
+while [ -n "$root" ] && [ ! -f "$root/$file" ]; do
+    root=${root%/*}
+done
+if [ -f "$root/$file" ]; then
+    echo "${path#"$root"/}" |sort --unique --output="$root/$file" - "$root/$file"
+else
+    echo "$file not found in the parents of $path, not added" >&2
+fi
